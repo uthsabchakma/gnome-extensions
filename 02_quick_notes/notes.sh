@@ -53,6 +53,7 @@ EOF
 cat > "$EXT_DIR/extension.js" <<'EOF'
 import St from 'gi://St';
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 import Clutter from 'gi://Clutter';
 import Pango from 'gi://Pango';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -147,6 +148,7 @@ export default class QuickNotesExtension extends Extension {
 
     disable() {
         this._clearFocusSource();
+        this._clearCopySource();
         this._button?.destroy();
         this._button = null;
         this._listBox = null;
@@ -180,7 +182,28 @@ export default class QuickNotesExtension extends Extension {
         this._rebuildList();
     }
 
+    _copyNote(text, icon) {
+        St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
+
+        // Show a check mark for a moment so you know it was copied
+        this._clearCopySource();
+        icon.icon_name = 'object-select-symbolic';
+        this._copySource = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+            icon.icon_name = 'edit-copy-symbolic';
+            this._copySource = 0;
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _clearCopySource() {
+        if (this._copySource) {
+            GLib.source_remove(this._copySource);
+            this._copySource = 0;
+        }
+    }
+
     _rebuildList() {
+        this._clearCopySource();
         this._listBox.destroy_all_children();
 
         this._notes.forEach((note, index) => {
@@ -203,7 +226,16 @@ export default class QuickNotesExtension extends Extension {
             });
             del.connect('clicked', () => this._deleteNote(index));
 
+            const copyIcon = new St.Icon({icon_name: 'edit-copy-symbolic', icon_size: 14});
+            const copy = new St.Button({
+                style_class: 'quick-notes-copy',
+                child: copyIcon,
+                y_align: Clutter.ActorAlign.START,
+            });
+            copy.connect('clicked', () => this._copyNote(note.text, copyIcon));
+
             row.add_child(label);
+            row.add_child(copy);
             row.add_child(del);
             this._listBox.add_child(row);
         });
@@ -214,22 +246,31 @@ export default class QuickNotesExtension extends Extension {
     }
 
     _load() {
+        if (!GLib.file_test(NOTES_FILE, GLib.FileTest.EXISTS))
+            return [];
+
         try {
-            const [ok, bytes] = GLib.file_get_contents(NOTES_FILE);
-            if (ok) {
-                const data = JSON.parse(new TextDecoder().decode(bytes));
-                if (Array.isArray(data))
-                    return data;
-            }
-        } catch (_e) {
-            // no notes file yet
+            const [, bytes] = GLib.file_get_contents(NOTES_FILE);
+            const data = JSON.parse(new TextDecoder().decode(bytes));
+            if (Array.isArray(data))
+                return data;
+        } catch (e) {
+            console.error(`Quick Notes: could not read notes: ${e}`);
+        }
+
+        // Move the unreadable file aside so the next save doesn't overwrite it
+        try {
+            const backup = Gio.File.new_for_path(`${NOTES_FILE}.broken-${Date.now()}`);
+            Gio.File.new_for_path(NOTES_FILE).move(backup, Gio.FileCopyFlags.NONE, null, null);
+        } catch (e) {
+            console.error(`Quick Notes: could not back up notes file: ${e}`);
         }
         return [];
     }
 
     _save() {
         try {
-            GLib.mkdir_with_parents(NOTES_DIR, 0o755);
+            GLib.mkdir_with_parents(NOTES_DIR, 0o700);
             GLib.file_set_contents(NOTES_FILE, JSON.stringify(this._notes, null, 2));
         } catch (e) {
             console.error(`Quick Notes: could not save notes: ${e}`);
@@ -265,6 +306,15 @@ cat > "$EXT_DIR/stylesheet.css" <<'EOF'
     border-radius: 6px;
 }
 
+.quick-notes-copy {
+    padding: 4px;
+    border-radius: 6px;
+}
+
+.quick-notes-copy:hover {
+    background-color: rgba(255, 255, 255, 0.15);
+}
+
 .quick-notes-del:hover {
     background-color: rgba(255, 80, 80, 0.35);
 }
@@ -282,6 +332,10 @@ cat > "$EXT_DIR/stylesheet.css" <<'EOF'
 }
 EOF
 echo "• Extension files written to $EXT_DIR"
+
+# Notes are private: only your user can read the notes folder
+mkdir -p "$HOME/.local/share/quick-notes"
+chmod 700 "$HOME/.local/share/quick-notes"
 
 # ---------- enable (takes effect at next login) ----------
 gsettings set org.gnome.shell disable-user-extensions false
